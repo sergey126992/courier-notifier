@@ -1,0 +1,24 @@
+# Собранные бинарники и артефакты
+/bin/
+/scripts/*.log
+*.pid
+/tests/load/bin/
+/tests/load/*.log
+/tests/load/*.json
+/notifier
+/notifier.exe
+/dist/
+/coverage.out
+/coverage.html
+
+# Локальное окружение: в репозитории только пример
+.env
+.env.*
+!.env.example
+
+# Кеши инструментов
+/.cache/
+/tmp/
+
+# Служебные файлы Serena
+/.serena/

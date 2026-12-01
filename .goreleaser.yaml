@@ -1,0 +1,66 @@
+# Сборка релизов сервиса оповещений (goreleaser v2).
+#
+# Версия, коммит и дата попадают в бинарник через -ldflags и видны
+# в выводе `notifier version`, в журнале старта и в ответе /health.
+version: 2
+
+project_name: notifier
+
+before:
+  hooks:
+    - go mod tidy
+    - go vet ./...
+
+builds:
+  - id: notifier
+    main: ./cmd/notifier
+    binary: notifier
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X main.buildVersion={{ .Version }}
+      - -X main.buildCommit={{ .Commit }}
+      - -X main.buildDate={{ .Date }}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    mod_timestamp: '{{ .CommitTimestamp }}'
+
+archives:
+  # В архиве только бинарник: конфигурация и спецификации лежат в репозитории.
+  - id: notifier
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    wrap_in_directory: true
+    files:
+      - none*
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+snapshot:
+  version_template: '{{ incpatch .Version }}-next'
+
+changelog:
+  # История версий ведётся в CHANGELOG.md, автогенерация не нужна.
+  disable: true
+
+release:
+  draft: true
+  prerelease: auto
+  footer: |
+    Порядок обновления и откат описаны в CHANGELOG.md.

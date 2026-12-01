@@ -1,0 +1,886 @@
+openapi: 3.0.3
+info:
+  title: Служебный интерфейс сервиса оповещений
+  version: 1.0.0
+  description: |
+    Служебный API сервиса оповещений courier-notifier.
+
+    Все маршруты `/api/v1/**` закрыты сервисным токеном
+    (`Authorization: Bearer <token>`); без токена и с неверным токеном ответ
+    одинаковый — `401` в формате `application/problem+json`. Маршрут вебхука
+    бота защищён секретом заголовка и существует только в режиме вебхука.
+    Персональные данные (адреса, телефоны, `chat_id`, токены устройств)
+    в ответы не попадают.
+  contact:
+    name: courier-notifier
+servers:
+  - url: http://localhost:8082
+    description: Локальный стенд
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      summary: Состояние зависимостей сервиса
+      security: []
+      responses:
+        '200':
+          description: Все проверки в норме
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '503':
+          description: Деградация зависимостей или превышение порога
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /ready:
+    get:
+      summary: Готовность принимать трафик
+      security: []
+      responses:
+        '200':
+          description: Сервис готов
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ready
+        '503':
+          description: Сервис не готов
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: unavailable
+  /metrics:
+    get:
+      summary: Экспорт метрик Prometheus
+      description: |
+        Отдаёт показатели сервиса в текстовом формате Prometheus 0.0.4.
+        Маршрут закрыт сервисным токеном (`Authorization: Bearer <token>`)
+        и существует только при `NOTIFIER_METRICS_ENABLED=true`. При
+        выключенном экспорте маршрут не зарегистрирован и отвечает `404`
+        в формате `application/problem+json`.
+      responses:
+        '200':
+          description: Показатели в текстовом формате Prometheus 0.0.4
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Экспорт метрик выключен (`NOTIFIER_METRICS_ENABLED=false`)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/notifications:
+    get:
+      summary: Страница журнала уведомлений
+      parameters:
+        - $ref: '#/components/parameters/Status'
+        - $ref: '#/components/parameters/Channel'
+        - $ref: '#/components/parameters/OrderID'
+        - $ref: '#/components/parameters/RecipientID'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Страница журнала
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationPage'
+        '400':
+          $ref: '#/components/responses/InvalidCursor'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/notifications/{id}/retry:
+    post:
+      summary: Ручной повтор строки журнала
+      parameters:
+        - $ref: '#/components/parameters/NotificationIDPath'
+      responses:
+        '200':
+          description: Строка возвращена в повтор
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notification'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Уведомление уже отправлено
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/push-messages:
+    get:
+      summary: Страница журнала push
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Страница журнала
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PushMessagePage'
+        '400':
+          $ref: '#/components/responses/InvalidCursor'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/dlq:
+    get:
+      summary: Страница очереди отказов
+      parameters:
+        - $ref: '#/components/parameters/Channel'
+        - $ref: '#/components/parameters/DlqState'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Страница очереди отказов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DlqEntryPage'
+        '400':
+          $ref: '#/components/responses/InvalidCursor'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+  /api/v1/dlq/{id}/replay:
+    post:
+      summary: Повтор записи очереди отказов
+      parameters:
+        - $ref: '#/components/parameters/DlqIDPath'
+      responses:
+        '200':
+          description: Запись помечена повторённой
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DlqReplay'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Запись не найдена
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Запись уже разобрана
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/device-tokens:
+    post:
+      summary: Регистрация или обновление токена устройства
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceTokenRequest'
+      responses:
+        '200':
+          description: Существующий токен обновлён
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceTokenResponse'
+        '201':
+          description: Токен зарегистрирован
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceTokenResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          description: Некорректные поля токена
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/device-tokens/{id}:
+    delete:
+      summary: Отзыв токена устройства
+      parameters:
+        - $ref: '#/components/parameters/DeviceTokenIDPath'
+      responses:
+        '202':
+          description: Токен уже был отозван
+        '204':
+          description: Токен отозван
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Токен не найден
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/preferences:
+    get:
+      summary: Действующие настройки получателя
+      parameters:
+        - $ref: '#/components/parameters/UserID'
+        - $ref: '#/components/parameters/Role'
+      responses:
+        '200':
+          description: Действующие настройки с пометкой источника
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreferencesResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+    patch:
+      summary: Сохранение набора настроек целиком
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PreferencesRequest'
+      responses:
+        '200':
+          description: Новое состояние настроек
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreferencesResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          description: Ошибки полей набора с кодами PREFERENCE_*
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/channel-bindings/telegram/start:
+    post:
+      summary: Выпуск одноразовой ссылки привязки Telegram
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserRequest'
+      responses:
+        '201':
+          description: Ссылка выпущена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelegramStart'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          description: Канал Telegram выключен
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/channel-bindings/telegram/confirm:
+    post:
+      summary: Подтверждение привязки по одноразовому токену
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TelegramConfirmRequest'
+      responses:
+        '200':
+          description: Привязка подтверждена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Binding'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Токен недействителен
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '410':
+          description: Срок действия токена истёк
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/channel-bindings/telegram:
+    delete:
+      summary: Отвязка канала Telegram
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserRequest'
+      responses:
+        '204':
+          description: Канал отвязан
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Активной привязки нет
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/channel-bindings:
+    get:
+      summary: Статусы привязок получателя без адресов
+      parameters:
+        - $ref: '#/components/parameters/UserID'
+      responses:
+        '200':
+          description: Список привязок
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BindingsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+  /api/v1/telegram/webhook:
+    post:
+      summary: Приём апдейтов бота в режиме вебхука
+      description: Маршрут существует только при режиме получения апдейтов webhook.
+      security: []
+      parameters:
+        - name: X-Telegram-Bot-Api-Secret-Token
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Апдейт принят
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    example: true
+        '403':
+          description: Секрет вебхука не совпал
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Сервисный токен служебного интерфейса
+  parameters:
+    Status:
+      name: status
+      in: query
+      schema:
+        type: string
+        enum: [created, queued, sent, error, failed]
+    Channel:
+      name: channel
+      in: query
+      schema:
+        type: string
+        enum: [email, push, telegram]
+    DlqState:
+      name: state
+      in: query
+      schema:
+        type: string
+        enum: [open, replayed, resolved]
+    OrderID:
+      name: order_id
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+    RecipientID:
+      name: recipient_id
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+    UserID:
+      name: user_id
+      in: query
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+    Role:
+      name: role
+      in: query
+      schema:
+        type: string
+        enum: [sender, courier, dispatcher, admin]
+    From:
+      name: from
+      in: query
+      schema:
+        type: string
+        format: date-time
+    To:
+      name: to
+      in: query
+      schema:
+        type: string
+        format: date-time
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+    Cursor:
+      name: cursor
+      in: query
+      description: Непрозрачный курсор предыдущей страницы (base64url)
+      schema:
+        type: string
+    NotificationIDPath:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+    DlqIDPath:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+    DeviceTokenIDPath:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+  responses:
+    Unauthorized:
+      description: Недействительный сервисный токен
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Запись не найдена
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ValidationFailed:
+      description: Некорректные параметры или тело запроса
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InvalidCursor:
+      description: Непрозрачный курсор повреждён
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InternalError:
+      description: Внутренняя ошибка без подробностей
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Health:
+      type: object
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        checks:
+          type: object
+          additionalProperties:
+            type: string
+        generated_at:
+          type: string
+          format: date-time
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        code:
+          type: string
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProblemField'
+    ProblemField:
+      type: object
+      required: [field, code]
+      properties:
+        field:
+          type: string
+        code:
+          type: string
+        row:
+          type: integer
+    Notification:
+      type: object
+      required: [id, event_id, recipient_id, recipient_role, channel, event_type, template, status, attempts, created_at, updated_at]
+      properties:
+        id:
+          type: integer
+        event_id:
+          type: string
+        order_id:
+          type: integer
+          nullable: true
+        recipient_id:
+          type: integer
+        recipient_role:
+          type: string
+        channel:
+          type: string
+        event_type:
+          type: string
+        template:
+          type: string
+        status:
+          type: string
+        attempts:
+          type: integer
+        error_code:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        sent_at:
+          type: string
+          format: date-time
+          nullable: true
+    NotificationPage:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notification'
+        next_cursor:
+          type: string
+          nullable: true
+    PushMessage:
+      type: object
+      required: [id, template, body]
+      properties:
+        id:
+          type: integer
+        notification_id:
+          type: integer
+          nullable: true
+        template:
+          type: string
+        body:
+          type: string
+        sent_at:
+          type: string
+          format: date-time
+          nullable: true
+    PushMessagePage:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/PushMessage'
+        next_cursor:
+          type: string
+          nullable: true
+    DlqEntry:
+      type: object
+      required: [id, notification_id, event_id, event_type, channel, state, attempts, replay_count, failed_at]
+      properties:
+        id:
+          type: integer
+        notification_id:
+          type: integer
+        event_id:
+          type: string
+        event_type:
+          type: string
+        order_id:
+          type: integer
+          nullable: true
+        channel:
+          type: string
+        state:
+          type: string
+        error_class:
+          type: string
+          nullable: true
+        error_code:
+          type: string
+          nullable: true
+        attempts:
+          type: integer
+        replay_count:
+          type: integer
+        failed_at:
+          type: string
+          format: date-time
+    DlqEntryPage:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/DlqEntry'
+        next_cursor:
+          type: string
+          nullable: true
+    DlqReplay:
+      type: object
+      required: [id, notification_id, state, replay_count]
+      properties:
+        id:
+          type: integer
+        notification_id:
+          type: integer
+        state:
+          type: string
+        replay_count:
+          type: integer
+        last_replayed_at:
+          type: string
+          format: date-time
+          nullable: true
+    DeviceTokenRequest:
+      type: object
+      required: [user_id, token, platform]
+      properties:
+        user_id:
+          type: integer
+          minimum: 1
+        token:
+          type: string
+        platform:
+          type: string
+          enum: [android, ios, web]
+        locale:
+          type: string
+        app_version:
+          type: string
+    DeviceToken:
+      type: object
+      required: [id, user_id, platform, fingerprint, last_seen_at]
+      properties:
+        id:
+          type: integer
+        user_id:
+          type: integer
+        platform:
+          type: string
+        fingerprint:
+          type: string
+        locale:
+          type: string
+        app_version:
+          type: string
+        last_seen_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: string
+          format: date-time
+          nullable: true
+    DeviceTokenResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/DeviceToken'
+    QuietHours:
+      type: object
+      required: [from, to, timezone]
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        timezone:
+          type: string
+    Preference:
+      type: object
+      required: [event_type, channels, source, locale]
+      properties:
+        event_type:
+          type: string
+        channels:
+          type: array
+          items:
+            type: string
+        source:
+          type: string
+          enum: [user, default, empty]
+        quiet_hours:
+          allOf:
+            - $ref: '#/components/schemas/QuietHours'
+          nullable: true
+        locale:
+          type: string
+    PreferencesResponse:
+      type: object
+      required: [user_id, preferences]
+      properties:
+        user_id:
+          type: integer
+        preferences:
+          type: array
+          items:
+            $ref: '#/components/schemas/Preference'
+    PreferencesRequest:
+      type: object
+      required: [user_id, preferences]
+      properties:
+        user_id:
+          type: integer
+          minimum: 1
+        role:
+          type: string
+          enum: [sender, courier, dispatcher, admin]
+        preferences:
+          type: array
+          items:
+            $ref: '#/components/schemas/PreferenceRequest'
+    PreferenceRequest:
+      type: object
+      required: [event_type]
+      properties:
+        event_type:
+          type: string
+        channels:
+          type: array
+          items:
+            type: string
+        quiet_hours:
+          $ref: '#/components/schemas/QuietHours'
+        locale:
+          type: string
+        reset:
+          type: boolean
+    UserRequest:
+      type: object
+      required: [user_id]
+      properties:
+        user_id:
+          type: integer
+          minimum: 1
+    TelegramStart:
+      type: object
+      required: [deep_link, expires_at, status]
+      properties:
+        deep_link:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+          example: pending
+    TelegramConfirmRequest:
+      type: object
+      required: [token, chat_id]
+      properties:
+        token:
+          type: string
+        chat_id:
+          type: string
+    Binding:
+      type: object
+      required: [channel, status]
+      properties:
+        channel:
+          type: string
+        status:
+          type: string
+          enum: [active, pending, revoked]
+        verified_at:
+          type: string
+          format: date-time
+          nullable: true
+        revoked_at:
+          type: string
+          format: date-time
+          nullable: true
+    BindingsResponse:
+      type: object
+      required: [bindings]
+      properties:
+        bindings:
+          type: array
+          items:
+            $ref: '#/components/schemas/Binding'

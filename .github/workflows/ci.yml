@@ -1,0 +1,338 @@
+name: CI
+
+# Единый рабочий процесс проекта: падение любой джобы должно блокировать
+# приём изменений. Итоговая джоба `verify` сводит результаты всех проверок.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOLANGCI_LINT_VERSION: v2.15.0
+  GOFUMPT_VERSION: v0.12.0
+  GOVULNCHECK_VERSION: v1.10.0
+
+  # Минимальный порог покрытия тестами. Падение ниже порога делает джобу красной.
+  COVERAGE_MIN: "55"
+
+  # Репозиторий монолита с общими схемами событий. Задаётся переменной
+  # репозитория COURIER_REPOSITORY, иначе берётся значение по умолчанию.
+  COURIER_REPOSITORY: ${{ vars.COURIER_REPOSITORY || 'sergey126992/courier' }}
+
+jobs:
+  # Сборка, ветеринар, линтер, форматирование, целостность зависимостей,
+  # поиск уязвимостей в зависимостях.
+  quality:
+    name: Качество кода
+    runs-on: ubuntu-latest
+    steps:
+      - name: Получение кода
+        uses: actions/checkout@v4
+
+      - name: Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Сборка
+        run: go build ./...
+
+      - name: Ветеринар
+        run: go vet ./...
+
+      - name: Зависимости без изменений
+        run: go mod tidy -diff
+
+      - name: Линтер
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+
+      - name: Форматирование
+        run: |
+          go install mvdan.cc/gofumpt@${GOFUMPT_VERSION}
+          "$(go env GOPATH)/bin/gofumpt" -d . | tee gofumpt.diff
+          if [ -s gofumpt.diff ]; then
+            echo "Код не отформатирован: gofumpt -w ."
+            exit 1
+          fi
+
+      - name: Уязвимости зависимостей
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
+  # Тесты с поиском гонок на реальных зависимостях и порог покрытия.
+  test:
+    name: Тесты и покрытие
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: notifier
+          POSTGRES_PASSWORD: notifier
+          POSTGRES_DB: notifier_testing
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U notifier -d notifier_testing"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+      rabbitmq:
+        image: rabbitmq:4-management-alpine
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+      mailpit:
+        image: axllent/mailpit:latest
+        ports:
+          - 1025:1025
+          - 8025:8025
+        options: >-
+          --health-cmd "/mailpit readyz"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      NOTIFIER_TEST_DATABASE_DSN: postgres://notifier:notifier@127.0.0.1:5432/notifier_testing?sslmode=disable
+      NOTIFIER_TEST_RABBITMQ_URL: amqp://guest:guest@127.0.0.1:5672/
+      NOTIFIER_TEST_SMTP_ADDR: 127.0.0.1:1025
+      # Схемы нужны контрактному тесту: в CI он обязателен, поэтому каталог
+      # монолита получается тем же шагом, что и в джобе contract.
+      NOTIFIER_CONTRACTS_DIR: ${{ github.workspace }}/courier/contracts/notifications
+    steps:
+      - name: Получение кода
+        uses: actions/checkout@v4
+
+      - name: Получение схем монолита
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.COURIER_REPOSITORY }}
+          path: courier
+          persist-credentials: false
+          token: ${{ secrets.COURIER_READ_TOKEN || github.token }}
+
+      - name: Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Тесты с поиском гонок и покрытием
+        run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Порог покрытия
+        run: |
+          total=$(go tool cover -func=coverage.out | tail -n 1 | awk '{print $3}' | tr -d '%')
+          echo "Покрытие: ${total}% (порог ${COVERAGE_MIN}%)"
+          awk -v total="${total}" -v min="${COVERAGE_MIN}" 'BEGIN {
+            if (total + 0 < min + 0) {
+              printf "Покрытие %s%% ниже порога %s%%\n", total, min
+              exit 1
+            }
+          }'
+
+  # Общие схемы событий берутся из репозитория монолита: копий в проекте нет.
+  contract:
+    name: Контракты событий
+    runs-on: ubuntu-latest
+    steps:
+      - name: Получение кода
+        uses: actions/checkout@v4
+
+      - name: Получение схем монолита
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.COURIER_REPOSITORY }}
+          path: courier
+          persist-credentials: false
+          token: ${{ secrets.COURIER_READ_TOKEN || github.token }}
+
+      - name: Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Схемы и примеры событий
+        env:
+          NOTIFIER_CONTRACTS_DIR: ${{ github.workspace }}/courier/contracts/notifications
+          NOTIFIER_CONTRACTS_REQUIRED: "1"
+        run: go test -v ./tests/contract/...
+
+  # Все тесты на реальных базе и брокере, поднятых сервисами джобы.
+  integration:
+    name: Интеграционные проверки
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: notifier
+          POSTGRES_PASSWORD: notifier
+          POSTGRES_DB: notifier_testing
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U notifier -d notifier_testing"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+      rabbitmq:
+        image: rabbitmq:4-management-alpine
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+      mailpit:
+        image: axllent/mailpit:latest
+        ports:
+          - 1025:1025
+          - 8025:8025
+        options: >-
+          --health-cmd "/mailpit readyz"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      NOTIFIER_TEST_DATABASE_DSN: postgres://notifier:notifier@127.0.0.1:5432/notifier_testing?sslmode=disable
+      NOTIFIER_TEST_RABBITMQ_URL: amqp://guest:guest@127.0.0.1:5672/
+      NOTIFIER_TEST_SMTP_ADDR: 127.0.0.1:1025
+      NOTIFIER_CONTRACTS_DIR: ${{ github.workspace }}/courier/contracts/notifications
+    steps:
+      - name: Получение кода
+        uses: actions/checkout@v4
+
+      - name: Получение схем монолита
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.COURIER_REPOSITORY }}
+          path: courier
+          persist-credentials: false
+          token: ${{ secrets.COURIER_READ_TOKEN || github.token }}
+
+      - name: Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Все тесты на реальных зависимостях
+        run: go test -count=1 ./...
+
+  # Сборка образа, справка, непривилегированный пользователь и ответ /health
+  # с поднятыми зависимостями и смонтированным каталогом схем.
+  image:
+    name: Образ
+    runs-on: ubuntu-latest
+    steps:
+      - name: Получение кода
+        uses: actions/checkout@v4
+
+      - name: Получение схем монолита
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.COURIER_REPOSITORY }}
+          path: courier
+          persist-credentials: false
+          token: ${{ secrets.COURIER_READ_TOKEN || github.token }}
+
+      - name: Сборка образа
+        run: |
+          docker build \
+            --build-arg VERSION="${GITHUB_SHA::7}" \
+            --build-arg COMMIT="${GITHUB_SHA}" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -f deploy/Dockerfile \
+            -t courier-notifier:ci \
+            .
+
+      - name: Справка без зависимостей
+        run: docker run --rm courier-notifier:ci --help
+
+      - name: Непривилегированный пользователь
+        run: |
+          user=$(docker image inspect courier-notifier:ci --format '{{.Config.User}}')
+          echo "Пользователь образа: ${user}"
+          test "${user}" = "nonroot:nonroot"
+
+      - name: Зависимости для проверки здоровья
+        run: |
+          docker network create notifier-ci
+          docker run -d --name ci-postgres --network notifier-ci \
+            -e POSTGRES_USER=notifier -e POSTGRES_PASSWORD=notifier -e POSTGRES_DB=notifier \
+            postgres:18-alpine
+          docker run -d --name ci-rabbitmq --network notifier-ci \
+            rabbitmq:4-management-alpine
+          for _ in $(seq 1 60); do
+            if docker exec ci-postgres pg_isready -U notifier -d notifier >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          for _ in $(seq 1 60); do
+            if docker exec ci-rabbitmq rabbitmq-diagnostics -q ping >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+
+      - name: Запуск образа и ответ /health
+        run: |
+          docker run -d --name ci-api --network notifier-ci -p 8082:8082 \
+            -e NOTIFIER_ENV=development \
+            -e NOTIFIER_HTTP_PORT=8082 \
+            -e NOTIFIER_DB_DSN="postgres://notifier:notifier@ci-postgres:5432/notifier?sslmode=disable" \
+            -e NOTIFIER_RABBITMQ_URL="amqp://guest:guest@ci-rabbitmq:5672/" \
+            -e NOTIFIER_CONTRACTS_DIR=/contracts \
+            -v "${GITHUB_WORKSPACE}/courier/contracts/notifications:/contracts:ro" \
+            courier-notifier:ci serve
+          for _ in $(seq 1 60); do
+            body=$(curl -fsS http://127.0.0.1:8082/health 2>/dev/null || true)
+            if echo "${body}" | grep -q '"status":"ok"'; then
+              echo "${body}"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Сервис не ответил 200 с состоянием ok"
+          docker logs ci-api || true
+          exit 1
+
+      - name: Журналы при сбое
+        if: failure()
+        run: |
+          docker logs ci-api 2>&1 || true
+          docker logs ci-postgres 2>&1 | tail -n 50 || true
+          docker logs ci-rabbitmq 2>&1 | tail -n 50 || true
+
+  # Итоговая джоба: любая неуспешная проверка делает её красной.
+  verify:
+    name: Все проверки
+    needs: [quality, test, contract, integration, image]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Неуспешные проверки
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: |
+          echo "Одна из проверок не завершилась успешно"
+          exit 1
+
+      - name: Успех
+        run: echo "Все проверки пройдены"

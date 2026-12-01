@@ -1,0 +1,179 @@
+# Локальный стенд сервиса оповещений.
+#
+# Запуск из корня проекта:
+#   docker compose -f deploy/docker-compose.yml --env-file deploy/.env.example up -d --build
+#
+# Профили:
+#   standalone — стенд со своим брокером rabbitmq (значение по умолчанию в deploy/.env.example);
+#   courier    — подключение к брокеру монолита: rabbitmq не поднимается,
+#                адрес задаётся переменной NOTIFIER_RABBITMQ_URL.
+name: courier-notifier
+
+# Общая часть всех ролей: один образ, различия только аргументом запуска.
+x-notifier: &notifier
+  image: courier-notifier:local
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+    args:
+      VERSION: ${NOTIFIER_VERSION:-dev}
+      COMMIT: ${NOTIFIER_COMMIT:-none}
+      BUILD_DATE: ${NOTIFIER_BUILD_DATE:-unknown}
+  restart: unless-stopped
+  # Остановка дольше таймаута из NOTIFIER_SHUTDOWN_TIMEOUT:
+  # потребитель успевает дождаться начатых сообщений.
+  stop_grace_period: 15s
+  environment:
+    NOTIFIER_ENV: ${NOTIFIER_ENV:-development}
+    NOTIFIER_HTTP_PORT: "8082"
+    NOTIFIER_DB_DSN: ${NOTIFIER_DB_DSN:-postgres://notifier:notifier@postgres:5432/notifier?sslmode=disable}
+    NOTIFIER_RABBITMQ_URL: ${NOTIFIER_RABBITMQ_URL:-amqp://notifier:notifier@rabbitmq:5672/}
+    NOTIFIER_CONTRACTS_DIR: /contracts
+    NOTIFIER_LOG_LEVEL: ${NOTIFIER_LOG_LEVEL:-info}
+    NOTIFIER_SHUTDOWN_TIMEOUT: ${NOTIFIER_SHUTDOWN_TIMEOUT:-10s}
+    NOTIFIER_HEALTH_TIMEOUT: ${NOTIFIER_HEALTH_TIMEOUT:-2s}
+    NOTIFIER_HEALTH_CACHE_TTL: ${NOTIFIER_HEALTH_CACHE_TTL:-5s}
+    # SMTP в стенде — mailpit; отправитель и ссылка трекинга безопасны для разработки.
+    NOTIFIER_SMTP_HOST: ${NOTIFIER_SMTP_HOST:-mailpit}
+    NOTIFIER_SMTP_PORT: ${NOTIFIER_SMTP_PORT:-1025}
+    NOTIFIER_SMTP_TLS: ${NOTIFIER_SMTP_TLS:-none}
+    NOTIFIER_SMTP_TIMEOUT: ${NOTIFIER_SMTP_TIMEOUT:-10s}
+    NOTIFIER_SMTP_FROM: ${NOTIFIER_SMTP_FROM:-notifier@kargo.local}
+    NOTIFIER_TRACKING_URL: ${NOTIFIER_TRACKING_URL:-https://kargo.ru/track/{tracking_code}}
+    NOTIFIER_SEND_INTERVAL: ${NOTIFIER_SEND_INTERVAL:-5s}
+    NOTIFIER_SEND_BATCH_SIZE: ${NOTIFIER_SEND_BATCH_SIZE:-50}
+    # Настройки получателя и цепочка каналов: email всегда последний,
+    # предел глубины замещения, откладываемые каналы и критичные события.
+    NOTIFIER_CHANNEL_PRIORITY: ${NOTIFIER_CHANNEL_PRIORITY:-push,telegram,email}
+    NOTIFIER_MAX_FALLBACK_DEPTH: ${NOTIFIER_MAX_FALLBACK_DEPTH:-3}
+    NOTIFIER_FALLBACK_ERROR_CODES: ${NOTIFIER_FALLBACK_ERROR_CODES:-NOTIFICATION_CHANNEL_UNAVAILABLE,NOTIFICATION_PROVIDER_REJECTED}
+    NOTIFIER_QUIET_HOURS_CHANNELS: ${NOTIFIER_QUIET_HOURS_CHANNELS:-push,telegram}
+    NOTIFIER_CRITICAL_EVENT_TYPES: ${NOTIFIER_CRITICAL_EVENT_TYPES:-order.delivered,order.failed}
+    NOTIFIER_DEFAULT_QUIET_TIMEZONE: ${NOTIFIER_DEFAULT_QUIET_TIMEZONE:-Europe/Moscow}
+    NOTIFIER_SENDER_EVENT_TYPES: ${NOTIFIER_SENDER_EVENT_TYPES:-order.created,order.assigned,order.picked_up,order.delivered,order.failed,order.cancelled}
+    NOTIFIER_COURIER_EVENT_TYPES: ${NOTIFIER_COURIER_EVENT_TYPES:-order.assigned,order.cancelled}
+    NOTIFIER_DISPATCHER_EVENT_TYPES: ${NOTIFIER_DISPATCHER_EVENT_TYPES:-}
+    NOTIFIER_ADMIN_EVENT_TYPES: ${NOTIFIER_ADMIN_EVENT_TYPES:-}
+    # Каналы и провайдеры: telegram включается осознанно, push по умолчанию fake.
+    NOTIFIER_ENABLED_CHANNELS: ${NOTIFIER_ENABLED_CHANNELS:-email,push}
+    NOTIFIER_PUSH_PROVIDER: ${NOTIFIER_PUSH_PROVIDER:-fake}
+    NOTIFIER_TELEGRAM_BOT_TOKEN: ${NOTIFIER_TELEGRAM_BOT_TOKEN:-}
+    NOTIFIER_TELEGRAM_BOT_USERNAME: ${NOTIFIER_TELEGRAM_BOT_USERNAME:-}
+    NOTIFIER_TELEGRAM_CLIENT: ${NOTIFIER_TELEGRAM_CLIENT:-http}
+    NOTIFIER_TELEGRAM_UPDATES_MODE: ${NOTIFIER_TELEGRAM_UPDATES_MODE:-polling}
+    NOTIFIER_TELEGRAM_LINK_TOKEN_TTL: ${NOTIFIER_TELEGRAM_LINK_TOKEN_TTL:-15m}
+    NOTIFIER_TELEGRAM_WEBHOOK_SECRET: ${NOTIFIER_TELEGRAM_WEBHOOK_SECRET:-}
+    NOTIFIER_TELEGRAM_WEBHOOK_URL: ${NOTIFIER_TELEGRAM_WEBHOOK_URL:-}
+    NOTIFIER_FCM_PROJECT_ID: ${NOTIFIER_FCM_PROJECT_ID:-}
+    NOTIFIER_FCM_CREDENTIALS_PATH: ${NOTIFIER_FCM_CREDENTIALS_PATH:-}
+    # Служебный API: без токена сервер не стартует; метрики отдаются под тем же токеном.
+    NOTIFIER_API_TOKEN: ${NOTIFIER_API_TOKEN:-local-service-token}
+    NOTIFIER_API_PAGE_LIMIT: ${NOTIFIER_API_PAGE_LIMIT:-50}
+    NOTIFIER_API_MAX_PAGE_LIMIT: ${NOTIFIER_API_MAX_PAGE_LIMIT:-200}
+    NOTIFIER_API_REQUEST_TIMEOUT: ${NOTIFIER_API_REQUEST_TIMEOUT:-10s}
+    NOTIFIER_API_BODY_LIMIT_BYTES: ${NOTIFIER_API_BODY_LIMIT_BYTES:-1048576}
+    NOTIFIER_API_PROBLEM_TYPE_BASE: ${NOTIFIER_API_PROBLEM_TYPE_BASE:-https://notifier.local/problems}
+    NOTIFIER_METRICS_ENABLED: ${NOTIFIER_METRICS_ENABLED:-true}
+    # Показатели и расписание: расписание вызывает те же проходы, что и отдельные роли.
+    NOTIFIER_METRICS_SEND_BUCKETS: ${NOTIFIER_METRICS_SEND_BUCKETS:-0.05,0.1,0.25,0.5,1,2,5,10}
+    NOTIFIER_METRICS_SNAPSHOT_INTERVAL: ${NOTIFIER_METRICS_SNAPSHOT_INTERVAL:-15s}
+    NOTIFIER_METRICS_SNAPSHOT_TTL: ${NOTIFIER_METRICS_SNAPSHOT_TTL:-60s}
+    NOTIFIER_SCHEDULER_SEND_INTERVAL: ${NOTIFIER_SCHEDULER_SEND_INTERVAL:-}
+    NOTIFIER_SCHEDULER_OUTBOX_INTERVAL: ${NOTIFIER_SCHEDULER_OUTBOX_INTERVAL:-}
+    NOTIFIER_SCHEDULER_PURGE_INTERVAL: ${NOTIFIER_SCHEDULER_PURGE_INTERVAL:-1h}
+    NOTIFIER_SCHEDULER_SNAPSHOT_INTERVAL: ${NOTIFIER_SCHEDULER_SNAPSHOT_INTERVAL:-15s}
+    NOTIFIER_PPROF_ADDR: ${NOTIFIER_PPROF_ADDR:-127.0.0.1:6060}
+    # Режим перехода: по умолчанию тень — каналы и обратные события выключены.
+    NOTIFIER_SENDER_ENABLED: ${NOTIFIER_SENDER_ENABLED:-false}
+    NOTIFIER_PUBLISH_REVERSE_EVENTS: ${NOTIFIER_PUBLISH_REVERSE_EVENTS:-false}
+  volumes:
+    # Общие схемы событий монолита: только чтение, копий в сервисе нет.
+    - ../../courier/contracts/notifications:/contracts:ro
+  depends_on:
+    postgres:
+      condition: service_healthy
+    rabbitmq:
+      # В профиле courier своего брокера нет: подключение к брокеру монолита.
+      condition: service_healthy
+      required: false
+    mailpit:
+      condition: service_healthy
+      required: false
+
+services:
+  # Служебный HTTP-сервер: /health, /ready и /metrics.
+  notifier-api:
+    <<: *notifier
+    command: ["serve"]
+    ports:
+      - "${NOTIFIER_API_PORT:-8082}:8082"
+
+  # Потребитель событий: держит соединение с брокером и корректно останавливается.
+  notifier-worker:
+    <<: *notifier
+    command: ["consume"]
+
+  # Планировщик: отправка пачки, публикация Outbox, очистка по срокам и снимок метрик.
+  # Роль долгоживущая: завершается по сигналу остановки, текущий проход доводится до конца.
+  notifier-scheduler:
+    <<: *notifier
+    command: ["scheduler"]
+
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: notifier
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-notifier}
+      POSTGRES_DB: notifier
+    ports:
+      - "${NOTIFIER_POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      # Отдельная база для проверок создаётся при первой инициализации.
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/10-testing-database.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notifier -d notifier"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    profiles: ["standalone"]
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: notifier
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-notifier}
+    ports:
+      - "${NOTIFIER_RABBITMQ_PORT:-5673}:5672"
+      - "${NOTIFIER_RABBITMQ_MANAGEMENT_PORT:-15673}:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "1"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "1"
+    ports:
+      - "${NOTIFIER_MAILPIT_SMTP_PORT:-1027}:1025"
+      - "${NOTIFIER_MAILPIT_UI_PORT:-8026}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
